@@ -1,0 +1,159 @@
+name: publish-site
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to publish to
+        type: choice
+        options: [dev, prod]
+        default: dev
+        required: true
+      app_ref:
+        description: App repo ref (branch, tag or SHA) to publish
+        type: string
+        default: main
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "0"
+
+jobs:
+  publish:
+    name: publish (${{ inputs.environment }})
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # The deploy role trusts only the environment:<env> OIDC sub, so this key is
+    # required; for prod it is also what waits for the required reviewer.
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: publish-site-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      TARGET_ENV: ${{ inputs.environment }}
+    steps:
+      - name: Validate environment
+        run: |
+          case "$TARGET_ENV" in
+            dev|prod) ;;
+            *) echo "invalid environment: $TARGET_ENV"; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.APP_REPO }}
+          ref: ${{ inputs.app_ref }}
+          path: app
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.11.1
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: init
+        working-directory: terraform
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=portfolio/${TARGET_ENV}.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION }}" \
+            -backend-config="use_lockfile=true"
+
+      - name: Read outputs
+        id: tf
+        working-directory: terraform
+        run: |
+          fail() {
+            echo "::error::terraform output '$1' is not available for ${TARGET_ENV}: apply the infrastructure for this environment (terraform workflow) before publishing"
+            exit 1
+          }
+          bucket=$(terraform output -raw site_bucket_name) && [ -n "$bucket" ] || fail site_bucket_name
+          distribution=$(terraform output -raw cloudfront_distribution_id) && [ -n "$distribution" ] || fail cloudfront_distribution_id
+          site_url=$(terraform output -raw site_url) && [ -n "$site_url" ] || fail site_url
+          {
+            echo "bucket=$bucket"
+            echo "distribution=$distribution"
+            echo "site_url=$site_url"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check app content
+        id: app
+        env:
+          APP_REF: ${{ inputs.app_ref }}
+        run: |
+          for f in index.html privacy.html terms.html style.css; do
+            [ -f "app/$f" ] || { echo "::error::app/$f is missing at ref ${APP_REF}"; exit 1; }
+          done
+          count=$(find app/images -type f ! -name '.*' 2>/dev/null | wc -l | tr -d ' ')
+          [ "$count" -gt 0 ] || { echo "::error::app/images is missing or empty; refusing to sync --delete"; exit 1; }
+          {
+            echo "sha=$(git -C app rev-parse HEAD)"
+            echo "files=$((count + 4))"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload assets (pass 1)
+        env:
+          BUCKET: ${{ steps.tf.outputs.bucket }}
+        run: |
+          aws s3 sync app/images "s3://${BUCKET}/images/" \
+            --delete --exclude ".*" \
+            --cache-control "public, max-age=86400" --no-progress
+          aws s3 cp app/style.css "s3://${BUCKET}/style.css" \
+            --cache-control "public, max-age=86400" --no-progress
+
+      - name: Upload HTML (pass 2)
+        env:
+          BUCKET: ${{ steps.tf.outputs.bucket }}
+        run: |
+          for f in index.html privacy.html terms.html; do
+            aws s3 cp "app/$f" "s3://${BUCKET}/$f" \
+              --cache-control "public, max-age=0, must-revalidate" --no-progress
+          done
+
+      - name: Invalidate CloudFront
+        env:
+          DISTRIBUTION: ${{ steps.tf.outputs.distribution }}
+        run: |
+          id=$(aws cloudfront create-invalidation \
+            --distribution-id "$DISTRIBUTION" --paths '/*' \
+            --query 'Invalidation.Id' --output text)
+          aws cloudfront wait invalidation-completed \
+            --distribution-id "$DISTRIBUTION" --id "$id"
+
+      - name: Summary
+        env:
+          APP_SHA: ${{ steps.app.outputs.sha }}
+          FILES: ${{ steps.app.outputs.files }}
+          SITE_URL: ${{ steps.tf.outputs.site_url }}
+          APP_REPO: ${{ vars.APP_REPO }}
+          APP_REF: ${{ inputs.app_ref }}
+        run: |
+          {
+            echo "### Published"
+            echo "- Environment: \`${TARGET_ENV}\`"
+            echo "- App repo: \`${APP_REPO}\` @ \`${APP_REF}\`"
+            echo "- App commit SHA: \`${APP_SHA}\`"
+            echo "- Files uploaded: ${FILES}"
+            echo "- Site URL: ${SITE_URL}"
+          } >> "$GITHUB_STEP_SUMMARY"
